@@ -12,13 +12,15 @@
 // try_node.segment: lock_index | lock_tail | closed
 // try_node.front:   begin_index | segment front
 //
-// lock_node.word:   parked | grant | head | lock_index | next
+// lock_node.word:   parked | head | grant | processed | lock_index | next
 // A node that saw a null tail already knows it is the head and keeps that in
-// a local. The head bit is written into a waiting successor: unconditionally
-// for a genuine front -- try unlock frees the owner and only a front polling
-// state_ takes the mutex itself -- but for a standby wake only once the node
-// parked, since a spinner already watches its own word. The parked bit is
-// set only once that node is about to sleep, and only then does the
+// a local. The head bit is only for a genuine front -- try unlock frees the
+// owner and only a front polling state_ takes the mutex itself. The
+// processed bit is a liveness witness, independent from the wake act: an
+// executor that takes over a parked successor sets it and delivers a wake
+// with the same mark, and the node erases it whenever it enters sleep, so
+// it always reads "processed and still watching". The parked bit is set
+// only once that node is about to sleep, and only then does the
 // predecessor wake it.
 //
 // A node never keeps the tail it displaced. That pointer is used once, to
@@ -158,6 +160,10 @@ class queue_mutex {
   // kHead: you are the queue front, acquire by CAS-ing state_ owner.
   // kGrant: ownership itself arrives with this bit; state_ stays kLock.
   static constexpr std::uint64_t kGrant = 0x4;
+  // kProcessed: an executor took this node over and delivered its wake;
+  // erased by the node itself on entering sleep, and by a waker rebuilding
+  // the downstream barrier. A liveness witness, not a wake record.
+  static constexpr std::uint64_t kProcessed = 0x8;
   static constexpr std::uint64_t kParked = 0x1;
   static constexpr std::uint64_t kClosed = 0x1;
   static constexpr std::uint64_t kReleased = 0x1;
@@ -181,10 +187,13 @@ class queue_mutex {
   // for it. Bounded so a wait must reach the park after finite progress.
   static constexpr std::uint32_t kYieldBridge = 12;
   // Standby wake pipeline: when a queued grant finds its target parked, walk
-  // the chain and mark further nodes head so their wakes are already in
+  // the chain and mark further nodes processed so their wakes are already in
   // flight when their turn comes. The count follows the last measured grant
-  // gap, one standby per kTicksPerStandby of observed handoff latency.
-  static constexpr std::uint32_t kStandbyMax = 8;
+  // gap, one standby per kTicksPerStandby of observed handoff latency, but
+  // never more than two: deeper witnesses only go stale between rounds and
+  // get reset at the barrier anyway, while each extra standby costs one
+  // kernel wake plus the core the woken node burns waiting for its turn.
+  static constexpr std::uint32_t kStandbyMax = 2;
   // Counts, not ns -- like the spin budgets, so the sizing follows the
   // machine's own rhythm (frequency, cache-sync speed) instead of pinning
   // the tuning to one frequency. ~1us on a 2GHz part.
@@ -262,20 +271,32 @@ class queue_mutex {
     }
   }
 
-  // Standby wake hint. Set only once the node parked: a spinner already
-  // watches its own word for the grant, and marking it would push it onto
-  // the state_-polling head branch, which has no park exit. A node that
-  // parks right after this load sleeps until its own grant, losing nothing
-  // but a pipeline slot. kParked is never cleared, so a load that finds it
-  // set cannot miss a node that ever slept.
-  static void mark_head(lock_node& node) {
+  // Processed witness, set with the wake that makes it true. Parked nodes
+  // only: a spinner watches its own word (kParked==0 already answers the
+  // granter) and a RMW here would bounce its poll line. A node that parks
+  // right after this load sleeps until its own grant, losing nothing but a
+  // pipeline slot. Already-witnessed nodes are left alone: their wake was
+  // delivered, and they have not slept since or they would have erased the
+  // witness on the way in.
+  static void mark_processed(lock_node& node) {
     std::uint64_t cur = node.word.load(std::memory_order_relaxed);
-    if ((cur & kParked) == 0) {
+    if ((cur & (kParked | kProcessed)) != kParked) {
       return;
     }
-    cur = node.word.fetch_or(kHead, std::memory_order_relaxed);
-    if ((cur & kParked) != 0) {
+    cur = node.word.fetch_or(kProcessed, std::memory_order_relaxed);
+    if ((cur & (kParked | kProcessed)) == kParked) {
       wake_word(node.word);
+    }
+  }
+
+  // Reset the processed witness, rebuilding the barrier downstream of a
+  // processed stretch. The node may still be spinning on the old wake, so
+  // this retires only the witness; its own kParked still tells the granter
+  // whether a wake is due.
+  static void unprocess(lock_node& node) {
+    const std::uint64_t cur = node.word.load(std::memory_order_relaxed);
+    if ((cur & kProcessed) != 0) {
+      node.word.fetch_and(~kProcessed, std::memory_order_relaxed);
     }
   }
 
@@ -290,9 +311,18 @@ class queue_mutex {
   }
 
   // Ownership transfer proper: the bit alone makes the target the holder.
+  // The wake is this executor's own observation of its successor: parked
+  // without a witness means possibly asleep -- wake. A witnessed node had
+  // its wake delivered with the mark and has not slept since -- it would
+  // have erased the witness -- so it is watching its word, and touching it
+  // after the grant would only race its exit. One race remains by design:
+  // an unwitnessed node granted between its park CAS and the park call
+  // itself aborts the park on the value check and can exit before this
+  // wake lands -- an OS-benign wake keyed on a dead stack address, the
+  // same tradeoff any futex mutex makes.
   static void grant_node(lock_node& node) {
     const std::uint64_t cur = node.word.fetch_or(kGrant, std::memory_order_relaxed);
-    if ((cur & kParked) != 0) {
+    if ((cur & (kParked | kProcessed)) == kParked) {
       wake_word(node.word);
     }
   }
@@ -451,8 +481,8 @@ inline void queue_mutex::wake_word(std::atomic<std::uint64_t>& word) noexcept {
 // died unreferenced. The holder is the only writer of that word -- successor
 // pointer, or null when the queue drained here -- so unlock is a plain load
 // of its own store, with no consume ordering against the grant. The
-// successor is marked head early on a spin entry, or on a parked entry when
-// the last measured hold is short enough to hide the wake (adaptive
+// successor is marked processed early on a spin entry, or on a parked entry
+// when the last measured hold is short enough to hide the wake (adaptive
 // pre-wake, see below).
 inline void queue_mutex::publish_successor(lock_node& self) {
   std::uint64_t mine = self.word.load(std::memory_order_relaxed);
@@ -473,19 +503,19 @@ inline void queue_mutex::publish_successor(lock_node& self) {
   }
   lock_front_.store(ptr_bits(next), std::memory_order_relaxed);
   // Adaptive pre-wake. A spin entry says handoffs are fast right now, so the
-  // early wake is free to send (and mark_head skips the successor while it
-  // spins anyway). A parked entry only says our own wait was slow; it says
-  // nothing about how long this critical section will keep a woken successor
-  // spinning, so that case is gated on time instead: stamp the acquire, and
-  // pre-wake only when the last measured hold says the section hides a wake
-  // for less than it burns.
+  // early wake is free to send (and mark_processed skips the successor
+  // while it spins anyway). A parked entry only says our own wait was slow;
+  // it says nothing about how long this critical section will keep a woken
+  // successor spinning, so that case is gated on time instead: stamp the
+  // acquire, and pre-wake only when the last measured hold says the section
+  // hides a wake for less than it burns.
   if ((mine & kParked) == 0) {
-    mark_head(*next);
+    mark_processed(*next);
     return;
   }
   acquire_ts_.store(tick_count(), std::memory_order_relaxed);
   if (hold_ticks_.load(std::memory_order_relaxed) <= kPreWakeMaxTicks) {
-    mark_head(*next);
+    mark_processed(*next);
   }
 }
 
@@ -537,10 +567,13 @@ inline void queue_mutex::wait_lock(lock_node& self, bool head, std::uint32_t& sp
         continue;
       }
     }
-    if ((word & kParked) == 0 && !cas(self.word, word, word | kParked)) {
+    // Entering sleep erases the processed witness: a granter must read
+    // "unprocessed + parked" here and wake us.
+    const std::uint64_t desire = (word & ~kProcessed) | kParked;
+    if (word != desire && !cas(self.word, word, desire)) {
       continue;
     }
-    park_word(self.word, word | kParked);
+    park_word(self.word, desire);
     word = self.word.load(std::memory_order_relaxed);
   }
 }
@@ -908,24 +941,58 @@ inline void queue_mutex::unlock() {
     if ((word & kParked) != 0) {
       // Convoy regime: handoffs are wake-limited while parked waiters leave
       // cores idle. Pipeline the wakes -- mark the next few queued nodes
-      // head, so their wake latency overlaps the turns ahead of them. Nodes
-      // still spinning are left alone by mark_head: they already watch
-      // their own word, and a mark would push them onto the state_ poll
-      // with no park exit. Every node walked is ungranted (grants happen in
-      // chain order), hence alive; all marking finishes before the grant,
-      // so no node is touched once it can die. The count follows the last
-      // grant gap: one standby per kTicksPerStandby of observed handoff latency,
-      // refilling deeper the slower the convoy runs. Fast-lane grants find
-      // no parked bit and skip this.
+      // processed, so their wake latency overlaps the turns ahead of them.
+      // The count follows the last grant gap: one standby per
+      // kTicksPerStandby of observed handoff latency, refilling deeper the
+      // slower the convoy runs. Fast-lane grants find no parked bit and
+      // skip this.
       const std::uint64_t prev = grant_ts_.exchange(now, std::memory_order_relaxed);
       std::uint64_t count = (now - prev) / kTicksPerStandby;
       if (count > kStandbyMax) {
         count = kStandbyMax;
       }
-      lock_node* standby = ptr_of<lock_node>(word);
-      for (std::uint64_t i = 0; i < count && standby != nullptr; ++i) {
-        mark_head(*standby);
-        standby = ptr_of<lock_node>(standby->word.load(std::memory_order_relaxed));
+      // Barrier discipline. A witnessed head cascades through witnessed
+      // nodes at memory speed -- every hop's grant rightly skips the wake
+      // -- so the chain must always keep one unprocessed node downstream
+      // of the witnessed stretch: the cascade meets a full wake path
+      // there, a kernel sync that re-bases the frontier before stale
+      // state can carry over. The walk below holds the barrier one hop
+      // ahead of the witnessed frontier -- reset the node ahead, witness
+      // the current one, advance -- so every instant leaves an
+      // unprocessed node behind every witnessed one, at any depth; the
+      // count only bounds the hops. Everything runs before the grant
+      // below; every node touched is ungranted (grants happen in chain
+      // order), hence alive.
+      lock_node* node = ptr_of<lock_node>(word);
+      if (node != nullptr && count != 0) {
+        if ((word & kProcessed) != 0) {
+          // A head carrying a stale witness: rebuild the barrier right
+          // behind it -- the successor stays unprocessed, so the head's
+          // own grant takes the full wake path -- and rouse the head now,
+          // before the grant; a witnessed target may not be touched
+          // afterwards (grant_node skips its wake).
+          unprocess(*node);
+          wake_word(next->word);
+          node = ptr_of<lock_node>(node->word.load(std::memory_order_relaxed));
+          --count;
+        }
+        while (node != nullptr && count != 0) {
+          lock_node* behind =
+              ptr_of<lock_node>(node->word.load(std::memory_order_relaxed));
+          if (behind == nullptr) {
+            // The tail stands as the barrier; only drop its stale witness.
+            unprocess(*node);
+            break;
+          }
+          unprocess(*behind);
+          mark_processed(*node);
+          node = behind;
+          --count;
+        }
+      } else if ((word & kProcessed) != 0) {
+        // Nothing behind to settle; still rouse the witnessed head before
+        // the grant, whose wake grant_node skips.
+        wake_word(next->word);
       }
     }
     // Steady-state handoff: the grant bit alone makes the successor the
